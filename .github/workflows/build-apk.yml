@@ -1,0 +1,77 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # Pakai Android SDK bawaan runner (nggak download dari dl.google.com)
+      - name: Siapkan Android SDK bawaan runner
+        run: |
+          set -e
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      # Gradle dipasang langsung, jadi nggak butuh file gradlew / gradle-wrapper.jar
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      # Cari folder proyek otomatis (biar aman kalau file ke-upload di dalam subfolder)
+      - name: Cari folder proyek
+        run: |
+          set -e
+          echo "Isi repo:"; ls -la
+          # Kalau proyek di-upload masih dalam bentuk .zip, ekstrak dulu
+          if ! find . -name settings.gradle -not -path "./.git/*" | grep -q .; then
+            for z in *.zip; do
+              [ -f "$z" ] || continue
+              echo "Ekstrak $z ..."
+              unzip -oq "$z" -d _src
+            done
+          fi
+          SETTINGS=$(find . -name settings.gradle -not -path "*/build/*" | head -1)
+          if [ -z "$SETTINGS" ]; then
+            echo "settings.gradle nggak ketemu! Cek apakah semua file proyek udah ke-upload."
+            exit 1
+          fi
+          PROJ_DIR=$(dirname "$SETTINGS")
+          echo "Folder proyek: $PROJ_DIR"
+          echo "PROJ_DIR=$PROJ_DIR" >> "$GITHUB_ENV"
+
+      - name: Build debug APK
+        run: |
+          cd "$PROJ_DIR"
+          set +e
+          gradle assembleDebug --no-daemon 2>&1 | tee build.log
+          CODE=${PIPESTATUS[0]}
+          if [ $CODE -ne 0 ]; then
+            # Taruh inti error di bagian Annotations / Summary biar gampang dibaca dari HP
+            {
+              echo '## Error build'
+              echo '```'
+              grep -E "error:|e: |What went wrong" -A6 build.log | head -60
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -E "\.java:[0-9]+: error:" build.log | head -10 | while read -r l; do echo "::error::$l"; done
+            grep -A4 "What went wrong" build.log | tr '\n' ' ' | sed 's/^/::error::/'
+            echo
+            exit $CODE
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DtboMaker-apk
+          path: "**/app/build/outputs/apk/debug/*.apk"
